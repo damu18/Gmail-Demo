@@ -2,7 +2,6 @@ import os
 from datetime import datetime, timezone
 from dotenv import load_dotenv
 from supabase import create_client, Client
-from thefuzz import fuzz
 from ticket_service import TicketCreate, build_ticket_record
 from email_ack import send_ticket_acknowledgment
 from followup_service import handle_if_sla_followup
@@ -54,20 +53,15 @@ def _match_and_update_existing_ticket(
     if not query_text or not existing_tickets:
         return None
 
+    # Only treat as an explicit ticket-code follow-up when the exact ticket code is present
     best_row = None
-    best_score = 0
-
     for row in existing_tickets:
         code = (row.get("ticket_code") or "").strip()
-        if not code:
-            continue
-        code_lower = code.lower()
-        score = 100 if code_lower in query_text else fuzz.partial_ratio(code_lower, query_text)
-        if score > best_score:
-            best_score = score
+        if code and code.lower() in query_text:
             best_row = row
+            break
 
-    if not best_row or best_score < 85:
+    if not best_row:
         return None
 
     breached = bool(best_row.get("sla_breached")) or _is_past_due(best_row.get("due_at"))
@@ -101,7 +95,7 @@ def create_ticket_and_acknowledge(payload: TicketCreate) -> dict:
 
     existing_tickets = supabase.table("tickets").select("*").execute().data or []
 
-    # 1. Check fuzzy match against existing ticket codes first so follow-ups update in-place
+    # 1. Check exact ticket_code mention first so explicit follow-ups update in-place
     updated_ticket = _match_and_update_existing_ticket(
         supabase,
         existing_tickets,
@@ -109,30 +103,40 @@ def create_ticket_and_acknowledge(payload: TicketCreate) -> dict:
         body,
     )
     if updated_ticket:
+        print(f"Updated existing ticket {updated_ticket.get('ticket_code')} via explicit code match.")
         return {
             "ticket": updated_ticket,
             "acknowledgment_sent": False,
             "sla_followup_updated": True,
         }
 
-    # 2. Fallback to existing SLA follow-up service if needed
-    breached_ticket = handle_if_sla_followup(
-        supabase,
-        existing_tickets,
-        sender_email,
-        subject,
-        body,
-    )
-    if breached_ticket:
-        return {
-            "ticket": breached_ticket,
-            "acknowledgment_sent": False,
-            "sla_followup_updated": True,
-        }
+    # 2. Check SLA follow-up only when subject/body signals a follow-up or reply
+    text_lower = f"{subject} {body}".lower()
+    if any(token in text_lower for token in ("follow up", "follow-up", "followup", "re:")):
+        breached_ticket = handle_if_sla_followup(
+            supabase,
+            existing_tickets,
+            sender_email,
+            subject,
+            body,
+        )
+        if breached_ticket:
+            print(f"Updated existing ticket {breached_ticket.get('ticket_code')} via SLA follow-up.")
+            return {
+                "ticket": breached_ticket,
+                "acknowledgment_sent": False,
+                "sla_followup_updated": True,
+            }
 
     # 3. Insert new ticket into Supabase `tickets` table
-    insert_response = supabase.table("tickets").insert(ticket_record).execute()
+    try:
+        insert_response = supabase.table("tickets").insert(ticket_record).execute()
+    except Exception as exc:
+        print(f"ERROR inserting ticket {ticket_record.get('ticket_code')} into Supabase: {exc}")
+        raise
+
     saved_ticket = insert_response.data[0] if insert_response.data else ticket_record
+    print(f"Created new ticket {saved_ticket.get('ticket_code')} in Supabase.")
 
     # 4. Send automated acknowledgment email (sent email is not stored in Supabase)
     ack_sent = send_ticket_acknowledgment(
